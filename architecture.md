@@ -82,9 +82,71 @@ App start, the window regaining focus, a 60-second interval, a best-effort flush
 
 ---
 
-## Auth *(stub)*
+## Auth
 
-Google sign-in via OAuth 2.0 authorization code + PKCE (`auth/GoogleAuthManager.kt`, `GoogleOAuth.kt`). Scoped to `drive.appdata` plus `openid`/`email`; scope-grant comparison handles OpenID Connect's expanded scope spellings. Tokens in a `TokenStore`; re-authorization is a warning shown to the user, never an automatic lockout. Each platform registers its own OAuth client.
+### The model: bring-your-own credentials, one slot per grant
+
+There is no auth server of ours. Every user creates their own OAuth clients (a Google client for Drive and AI, a GitHub App for the issue mirror) and pastes their ids into git-ignored `local.properties` (`google.desktop.clientId/Secret`, `github.clientId/Secret`); the build generates an internal `LocalSecrets` object from it. Desktop "installed app" client secrets are not truly confidential — PKCE is the actual protection, and the *user's* consent is the authority.
+
+Every grant lives in its own **credential slot** (`TokenSlot`: `GOOGLE`, `AI`, `GITHUB`) so they are independent by construction: re-consenting, refreshing, expiring or revoking one never disturbs the others. Slots are backed by the platform's secure storage through the `TokenStore` interface:
+
+| Platform | Implementation |
+|---|---|
+| macOS | login Keychain via the `/usr/bin/security` CLI (no JNI dependency) |
+| Android | AES/GCM key in the **Android Keystore** (the key never leaves secure hardware); ciphertext in SharedPreferences |
+| iOS | native Keychain via cinterop |
+| desktop (non-mac) | 0600 file under the home directory — dev-grade, flagged for replacement (DPAPI/libsecret) |
+
+The interface exists so the storage swap is a one-line change; the only plaintext-SQLite-style fallback is the development-grade file store, documented as such in its own code.
+
+### Google (Drive): authorization code + PKCE
+
+`GoogleAuthManager` drives the flow (`GoogleOAuth.kt` / `GoogleAuthManager.kt`):
+
+1. **Authorization URL** — S256 code challenge, random `state` (CSRF protection), `access_type=offline` + `prompt=consent` so Google actually issues a refresh token.
+2. **Loopback redirect** — a one-shot HTTP server on `127.0.0.1:8765` catches the redirect; the `state` is verified, and a mismatch aborts rather than silently failing.
+3. **Code exchange** — at Google's token endpoint (the client secret, where the platform requires it).
+4. **Persist** — `AuthTokens` (access, refresh, expiry, email, scope) into the slot.
+
+Scopes: `drive.appdata` + `openid`/`email`, and the app **requires only `drive.appdata`** — the identity scopes are cosmetic (they show the address in the sidebar). The grant comparison normalizes OpenID Connect's expanded scope spellings (Google records `…/userinfo.email` for a requested `email`): a *strict* comparison here once demanded a fresh sign-in on every launch, which is why this check is a warning, not a gate.
+
+Launch and lifetime:
+
+- `restore()` rebuilds the signed-in account from the slot; nothing is re-consented at launch.
+- `needsReauthorization()` is a **warning the user decides on** — deciding for them (clearing the sign-in, refusing to open their notes) turns a wrong guess into a lockout, and this check has been wrong once.
+- `accessToken()` refreshes when within 60 s of expiry and saves the refreshed tokens back; a rejected refresh throws with guidance instead of pretending to be signed out — an OAuth client in Google's **Testing** mode expires refresh tokens after 7 days, which presents as "it worked last week and is broken now".
+- `signOut()` clears the account's grants (Drive **and** AI) — the AI grant is account-scoped and must not outlive the account.
+
+Account scoping rides the same identity: each account's database is named after it, and a mismatch refuses to sync rather than risk mixing two people's notes.
+
+### AI: a second Google grant, consented on demand
+
+The AI features run on **their own grant** in `TokenSlot.AI`, deliberately separate from the Drive sign-in: a user who never touches AI never sees a wider consent screen, and the two grants expire, refresh and can be revoked independently.
+
+- `enableAi()` runs the same grant machinery pointed at the AI slot with `cloud-platform` + `generative-language.retriever` — the pair that is both accepted by the consent configuration and accepted by the Gemini API (a bare `generative-language` scope is refused by the consent configuration; a `cloud-platform`-only token is refused by the API with "insufficient authentication scopes" — both learned live).
+- `needsAiAuthorization()` is checked **lazily** — when the user reaches for AI in settings — never at sign-in, so the base grant stays minimal.
+- `aiAccessToken()` refreshes per-slot, with its own failure guidance ("so AI features are unavailable").
+- The grant is the setting: the sidebar's "Enable AI…" runs the consent; there is no separate toggle to disagree with the consent screen.
+
+### GitHub: a user-to-server token, deliberately not installation tokens
+
+`GitHubAuthManager` runs a GitHub App authorization-code + PKCE flow through the same loopback helper, then asks GitHub who the user is so the UI can show a login. The client secret is required by GitHub's token endpoint even with PKCE; for a distributed client it is not truly confidential, and PKCE carries the security. **Installation tokens are explicitly avoided** — they would need the GitHub App's private key, which cannot ship in a desktop or mobile binary. The user token is limited to what the user installed the app on and what was granted; linking repositories enumerates the installations that token can see.
+
+### What this architecture buys
+
+- **No server, no shared secret for a server flow**: users own their consents; Google and GitHub talk to the user's own projects.
+- **Grant independence**: Drive, AI and GitHub tokens have separate lifecycles and separate failure modes, each with its own readable error.
+- **Secure at rest on all three platforms**, with the storage interface isolating the platform specifics.
+- **Honest failure states**: refresh failures, scope gaps and state mismatches surface as user-decidable messages, never as silent lockouts or silent fallbacks.
+
+| File | Role |
+|---|---|
+| `auth/GoogleAuthManager.kt` | Google grants: Drive sign-in, AI enablement, per-slot refresh |
+| `auth/GoogleOAuth.kt` | Scope constants, authorization URLs, PKCE, the platform `expect`s |
+| `auth/GitHubAuthManager.kt` / `GitHubOAuth.kt` | The GitHub App user-to-server flow |
+| `auth/TokenStore.kt` + platform actuals | Slot-based secure storage (Keychain / Keystore / files) |
+| `auth/Pkce.kt`, `auth/Sha256.kt` | RFC 7636 helpers (S256 only) |
+| `auth/OAuthModels.kt` | Token/response DTOs |
 
 ---
 
